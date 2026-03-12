@@ -234,6 +234,14 @@ class AsyncMysqlConnectionPool {
    *                        specifies whether connections in the pool will be
    *                        destroyed based on how long it sits idle or total
    *                        age in the pool. The default is `'Age'`.
+   * - `persistent_id`: A `string` that, when provided, causes the pool to be
+   *                    stored in a process-global registry. Pools with the same
+   *                    `persistent_id` are shared across requests, enabling true
+   *                    connection reuse in long-running server processes. When
+   *                    omitted, the pool is request-scoped (the default
+   *                    behavior). If a pool with the given ID already exists but
+   *                    with different options, the existing pool is returned and
+   *                    a warning is logged.
    *
    * @param $pool_options - The `array` of options for the connection pool.
    *                        The key to each array element is an option listed
@@ -330,6 +338,20 @@ class AsyncMysqlConnectionPool {
   ):
   /* HH_FIXME[2049] TODO(T121423772) [systemlib] Hack Collections */
   Awaitable<(AsyncMysqlConnectResult, Vector<AsyncMysqlQueryResult>)>;
+
+  /**
+   * Shut down and remove a persistent connection pool.
+   *
+   * This destroys the persistent pool identified by `$persistent_id`,
+   * shutting down all its cached connections. A subsequent construction with
+   * the same `persistent_id` will create a fresh pool.
+   *
+   * @param $persistent_id - The identifier of the persistent pool to reset.
+   * @return - `true` if the pool was found and reset, `false` if no pool with
+   *           the given ID exists.
+   */
+  <<__Native>>
+  public static function resetPool(string $persistent_id): bool;
 }
 
 /**

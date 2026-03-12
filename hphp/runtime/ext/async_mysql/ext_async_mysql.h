@@ -49,6 +49,7 @@ struct AsyncMysqlConnectionPool :
   void sweep();
 
   std::shared_ptr<am::AsyncConnectionPool> m_async_pool;
+  bool m_persistent{false};
 
   AsyncMysqlConnectionPool(const AsyncMysqlConnectionPool&) = delete;
   AsyncMysqlConnectionPool& operator=(const AsyncMysqlConnectionPool&) = delete;

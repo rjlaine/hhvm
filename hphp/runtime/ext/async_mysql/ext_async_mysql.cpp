@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <folly/Singleton.h>
+#include <folly/Synchronized.h>
 #include <folly/ssl/OpenSSLCertUtils.h>
 #include <squangle/mysql_client/AsyncHelpers.h>
 #include <squangle/mysql_client/ClientPool.h>
@@ -42,6 +43,16 @@ namespace HPHP {
 using AsyncMysqlClientPool = am::ClientPool<am::AsyncMysqlClient, am::AsyncMysqlClientFactory>;
 
 namespace {
+
+struct PersistentPoolEntry {
+  std::shared_ptr<am::AsyncConnectionPool> pool;
+  am::PoolOptions options;
+};
+
+folly::Synchronized<
+    std::unordered_map<std::string, PersistentPoolEntry>>
+    s_persistentPools;
+
 int HdfAsyncMysqlClientPoolSize = -1;
 
 struct SQLQuery : SystemLib::ClassLoader<"HH\\Lib\\SQL\\Query"> {};
@@ -804,7 +815,8 @@ const StaticString s_per_key_connection_limit("per_key_connection_limit"),
     s_pool_connection_limit("pool_connection_limit"),
     s_idle_timeout_micros("idle_timeout_micros"),
     s_age_timeout_micros("age_timeout_micros"),
-    s_expiration_policy("expiration_policy");
+    s_expiration_policy("expiration_policy"),
+    s_persistent_id("persistent_id");
 
 static void
 HHVM_METHOD(AsyncMysqlConnectionPool, __construct, const Array& options) {
@@ -831,13 +843,55 @@ HHVM_METHOD(AsyncMysqlConnectionPool, __construct, const Array& options) {
                                   ? am::ExpirationPolicy::IdleTime
                                   : am::ExpirationPolicy::Age);
   }
-  data->m_async_pool =
-      am::AsyncConnectionPool::makePool(getClient(), pool_options);
+
+  if (options.exists(s_persistent_id)) {
+    auto persistent_id = options[s_persistent_id].toString().toCppString();
+
+    // Fast path: read lock for the common case (pool already exists)
+    {
+      auto locked = s_persistentPools.rlock();
+      auto it = locked->find(persistent_id);
+      if (it != locked->end()) {
+        if (it->second.options != pool_options) {
+          Logger::Warning(
+              "AsyncMysqlConnectionPool: options mismatch for persistent_id"
+              " '%s', reusing existing pool with original options",
+              persistent_id.c_str());
+        }
+        data->m_async_pool = it->second.pool;
+        data->m_persistent = true;
+        return;
+      }
+    }
+
+    // Slow path: write lock for pool creation
+    auto locked = s_persistentPools.wlock();
+    auto it = locked->find(persistent_id);
+    if (it != locked->end()) {
+      if (it->second.options != pool_options) {
+        Logger::Warning(
+            "AsyncMysqlConnectionPool: options mismatch for persistent_id '%s',"
+            " reusing existing pool with original options",
+            persistent_id.c_str());
+      }
+      data->m_async_pool = it->second.pool;
+    } else {
+      auto pool = am::AsyncConnectionPool::makePool(getClient(), pool_options);
+      locked->emplace(persistent_id, PersistentPoolEntry{pool, pool_options});
+      data->m_async_pool = std::move(pool);
+    }
+    data->m_persistent = true;
+  } else {
+    data->m_async_pool =
+        am::AsyncConnectionPool::makePool(getClient(), pool_options);
+  }
 }
 
 void AsyncMysqlConnectionPool::sweep() {
   if (m_async_pool) {
-    m_async_pool->shutdown();
+    if (!m_persistent) {
+      m_async_pool->shutdown();
+    }
     m_async_pool.reset();
   }
 }
@@ -857,6 +911,20 @@ const StaticString s_created_pool_connections("created_pool_connections"),
     s_destroyed_pool_connections("destroyed_pool_connections"),
     s_connections_requested("connections_requested"), s_pool_hits("pool_hits"),
     s_pool_misses("pool_misses");
+
+static bool
+HHVM_STATIC_METHOD(AsyncMysqlConnectionPool, resetPool,
+                   const String& persistent_id) {
+  auto id = persistent_id.toCppString();
+  auto locked = s_persistentPools.wlock();
+  auto it = locked->find(id);
+  if (it == locked->end()) {
+    return false;
+  }
+  it->second.pool->shutdown();
+  locked->erase(it);
+  return true;
+}
 
 static Array HHVM_METHOD(AsyncMysqlConnectionPool, getPoolStats) {
   auto* data = Native::data<AsyncMysqlConnectionPool>(this_);
@@ -2231,6 +2299,7 @@ static struct AsyncMysqlExtension final : Extension {
 
     HHVM_ME(AsyncMysqlConnectionPool, __construct);
     HHVM_ME(AsyncMysqlConnectionPool, getPoolStats);
+    HHVM_STATIC_ME(AsyncMysqlConnectionPool, resetPool);
     HHVM_ME(AsyncMysqlConnectionPool, connect);
     HHVM_ME(AsyncMysqlConnectionPool, connectWithOpts);
     HHVM_ME(AsyncMysqlConnectionPool, connectAndQuery);
@@ -2412,6 +2481,14 @@ static struct AsyncMysqlExtension final : Extension {
         config,
         "AsyncMysql.ClientPoolSize",
         2);
+  }
+
+  void moduleShutdown() override {
+    auto locked = s_persistentPools.wlock();
+    for (auto& [id, entry] : *locked) {
+      entry.pool->shutdown();
+    }
+    locked->clear();
   }
 } s_async_mysql_extension;
 
